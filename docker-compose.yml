@@ -80,6 +80,9 @@ services:
       - CONCURRENT_SEGMENTS=8
       - MAX_INFLIGHT=32
       - FORMAT_PASS=1
+      # 'zh' = Chinese interpreter transcripts; 'ko-zh' = Korean-only audio
+      # -> verbatim Hangul + Chinese translation (two output files).
+      - LANG_MODE=zh
     depends_on:
       - qwen3-omni-instruct
     networks:

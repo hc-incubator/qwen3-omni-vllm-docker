@@ -339,6 +339,30 @@ docker logs -f qwen3-omni-30b-a3b-thinking
 ./stop.sh thinking
 ```
 
+## Audio Transcription (qwen3-omni-serve)
+
+The `qwen3-omni-serve` service (port 5000) wraps the vLLM model in a chunked
+transcription pipeline. Drop media files into `app\inputs` and run:
+
+```powershell
+.\transcribe.bat              # zh mode (default)
+.\transcribe.bat -LangMode ko-zh   # Korean-only audio
+.\transcribe-ko.bat           # same as above, dedicated script
+```
+
+| Mode | Input | Output in `app\outputs` |
+| ---- | ----- | ----------------------- |
+| `zh` (default) | Korean lecture with a Chinese interpreter on the track | `<name>.txt` — Chinese interpreter transcript only (Korean is dropped) |
+| `ko-zh` | Korean-only audio (no interpreter) | `<name>.ko.txt` — verbatim Hangul transcript, `<name>.zh.txt` — Traditional Chinese translation |
+
+Per-segment flow for `ko-zh`: silence-aware splitting → per-chunk verbatim
+Hangul ASR → per-segment text-only pass translating to Traditional Chinese.
+
+The HTTP API accepts the same choice via `lang_mode` (form field or query
+param): `POST /transcribe/json` returns `{"korean": ..., "chinese": ...}`,
+`POST /transcribe` returns a zip with both files. The server-wide default is
+the `LANG_MODE` env var of the serve container (default `zh`).
+
 ## Troubleshooting
 
 - **Script permissions**: `chmod +x *.sh` or `make setup`

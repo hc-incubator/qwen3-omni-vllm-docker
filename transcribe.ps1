@@ -1,5 +1,13 @@
 # transcribe.ps1 - Batch transcribe all media files in app\inputs
 # Uses docker exec to run qwen3_omni.py inside the container
+#
+# -LangMode zh     (default) Korean/Chinese interpreted audio -> Chinese transcript (.txt)
+# -LangMode ko-zh  Korean-only audio -> Korean transcript (.ko.txt) + Chinese translation (.zh.txt)
+
+param(
+    [ValidateSet('zh', 'ko-zh')]
+    [string]$LangMode = 'zh'
+)
 
 $scriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $inputsDir  = Join-Path $scriptDir "app\inputs"
@@ -17,6 +25,7 @@ Write-Host "============================================================"
 Write-Host " Inputs:    $inputsDir"
 Write-Host " Outputs:   $outputsDir"
 Write-Host " Container: $container"
+Write-Host " Mode:      $LangMode"
 Write-Host "============================================================"
 Write-Host ""
 
@@ -64,12 +73,20 @@ foreach ($ext in $extensions) {
         $containerPath = "/app/inputs/$($file.Name)"
 
         Write-Host "[INFO] Processing: $($file.Name)"
-        Write-Host "[INFO] Output:     $($file.BaseName).txt"
+        if ($LangMode -eq 'ko-zh') {
+            Write-Host "[INFO] Outputs:    $($file.BaseName).ko.txt + $($file.BaseName).zh.txt"
+        } else {
+            Write-Host "[INFO] Output:     $($file.BaseName).txt"
+        }
 
-        docker exec $container python -u /app/serve/qwen3_omni.py --file $containerPath
+        docker exec $container python -u /app/serve/qwen3_omni.py --file $containerPath --lang-mode $LangMode
 
         if ($LASTEXITCODE -eq 0) {
-            Write-Host "[OK]  Saved: app\outputs\$($file.BaseName).txt"
+            if ($LangMode -eq 'ko-zh') {
+                Write-Host "[OK]  Saved: app\outputs\$($file.BaseName).ko.txt + $($file.BaseName).zh.txt"
+            } else {
+                Write-Host "[OK]  Saved: app\outputs\$($file.BaseName).txt"
+            }
             $success++
         } else {
             Write-Host "[ERR] Failed: $($file.Name)"

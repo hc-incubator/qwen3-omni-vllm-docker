@@ -1,1 +1,1 @@
-@powershell -ExecutionPolicy Bypass -File "%~dp0transcribe.ps1"
+@powershell -ExecutionPolicy Bypass -File "%~dp0transcribe.ps1" %*

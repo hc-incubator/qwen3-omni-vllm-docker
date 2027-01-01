@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import uuid
+import zipfile
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -68,6 +69,10 @@ app_config = {
     'max_inflight': int(os.environ.get('MAX_INFLIGHT', '32')),
     # Text-only LLM pass that applies number / Bible-reference / punctuation rules.
     'format_pass': os.environ.get('FORMAT_PASS', '1') == '1',
+    # 'zh': Chinese interpreter transcripts of Korean/Chinese audio (default).
+    # 'ko-zh': Korean-only audio -> verbatim Hangul transcript + Chinese translation,
+    # written as two files (<name>.ko.txt / <name>.zh.txt).
+    'lang_mode': os.environ.get('LANG_MODE', 'zh').lower(),
 }
 
 # Only used when a caller supplies its own prompt/system_prompt (single-pass mode).
@@ -92,6 +97,23 @@ ASR_PROMPT = "Transcribe the audio into text in the original spoken language. Do
 # Pass B: the clip is already Chinese-only. On long clips ASR_PROMPT sometimes
 # yields just "...", so use bare ASR prompts, the second as a retry.
 RUN_ASR_PROMPTS = ("Transcribe the audio into text.", "请将这段中文语音转换为纯文本。")
+
+# ko-zh mode (Korean-only recordings): verbatim Hangul ASR per chunk, then a
+# text-only pass translating the segment into Traditional Chinese. The ASR
+# prompt names Hangul explicitly; the generic ASR_PROMPT drifts to English or
+# Chinese on some Korean clips.
+KO_ASR_PROMPT = ("Transcribe the Korean audio into Korean text (Hangul), "
+                 "exactly as spoken. Do not translate.")
+KO_TRANSLATE_SYSTEM_PROMPT = (
+    "你是專業的韓譯中翻譯員。使用者會給你一段韓語語音辨識的逐字稿（講道或講座內容）。\n"
+    "任務：翻譯成繁體中文，只輸出譯文全文，不加任何說明、標題或註解。\n"
+    "- 忠實翻譯全部內容：不遺漏、不新增、不摘要、不改寫原意。\n"
+    "- 聖經人物與書卷用繁體中文教會慣用譯名（예수 → 耶穌、요한복음 → 約翰福音）；"
+    "其他人名、地名用常見中文譯音。\n"
+    "- 原文沒有的內容絕不自行加入。\n"
+    "- 口語感嘆詞照翻；韓語填充詞（음、저기）可省略。\n"
+)
+KO_TRANSLATE_USER_PROMPT = "請把以下韓語逐字稿翻譯成繁體中文：\n\n"
 
 # Pass C: chunks whose plain ASR came back Korean may still carry an interpreter
 # talking over the Korean speaker; pull out only the Chinese that is spoken.
@@ -323,6 +345,11 @@ def to_traditional(text, request_id=''):
 #   C. ask Korean chunks only for Chinese spoken over them (simultaneous
 #      interpretation),
 #   D. apply formatting rules in a text-only pass, guarded against rewrites.
+#
+# ko-zh mode is separate and simpler: Korean-only recordings go through
+# _transcribe_korean_segment (verbatim Hangul ASR per chunk, then a per-segment
+# text-only translation into Traditional Chinese) and produce two texts,
+# written as <name>.ko.txt and <name>.zh.txt.
 
 def _wav_data_url(samples, sr):
     buf = io.BytesIO()
@@ -394,6 +421,26 @@ def _clean(text):
     return text.strip(' ，、,')
 
 
+def _ko_zh_pair(base_path):
+    """base.txt -> (base.ko.txt, base.zh.txt)."""
+    stem, ext = os.path.splitext(base_path)
+    ext = ext or '.txt'
+    return stem + '.ko' + ext, stem + '.zh' + ext
+
+
+def _clean_ko(text):
+    """Collapse decoder loops in a Korean ASR result; Hangul stays (it is the content)."""
+    text = LOOP_RE.sub(r'\1', text)
+    text = re.sub(r'[ \t]*\n[ \t]*', ' ', text)
+    text = re.sub(r'[ \t]{2,}', ' ', text)
+    return text.strip()
+
+
+def _join_korean(parts):
+    """Join ASR chunks with a single space (Korean text is space-separated)."""
+    return ' '.join(p.strip() for p in parts if p.strip())
+
+
 def _han_only(text):
     return ''.join(HAN_RE.findall(text))
 
@@ -432,8 +479,62 @@ def _format_text(text, request_id):
     return out
 
 
-def transcribe_segment(samples, sr, request_id, enable_s2t=True):
-    """Chinese-only transcript of one segment of a possibly Korean/Chinese recording."""
+def _translate_korean(ko_text, request_id):
+    """Korean transcript -> Traditional Chinese. Returns '' if both attempts fail."""
+    messages = [
+        {"role": "system", "content": KO_TRANSLATE_SYSTEM_PROMPT},
+        {"role": "user", "content": KO_TRANSLATE_USER_PROMPT + ko_text},
+    ]
+    # Chinese translations run shorter than the Korean source; 2x is headroom.
+    max_tokens = min(app_config['max_tokens'], 64 + 2 * len(ko_text))
+    for attempt in (1, 2):
+        try:
+            text, finish = _chat(messages, max_tokens)
+        except Exception as e:
+            print(f"[{request_id}] Korean->Chinese translation failed (attempt {attempt}): {e}")
+            continue
+        if finish == 'stop' and text.strip():
+            return to_traditional(text, request_id)
+        print(f"[{request_id}] Korean->Chinese translation incomplete (attempt {attempt}, finish={finish})")
+    return ''
+
+
+def _transcribe_korean_segment(samples, sr, request_id):
+    """ko-zh mode: verbatim Hangul transcript + Traditional Chinese translation
+    of one segment of a Korean-only recording. Returns (korean, chinese)."""
+    pool = get_request_pool()
+    chunks = _speech_chunks(samples, sr)
+    if not chunks:
+        return '', ''
+
+    # Same plain per-chunk ASR as Pass A of the Chinese pipeline, but with a
+    # prompt that keeps the output in Hangul.
+    asr = list(pool.map(lambda c: _audio_chat(samples[c[0]:c[1]], sr, KO_ASR_PROMPT), chunks))
+
+    parts = []
+    for text, _ in asr:
+        text = _clean_ko(text)
+        if HANGUL_RE.search(text):
+            parts.append(text)
+    ko_text = _join_korean(parts)
+    print(f"[{request_id}] {len(chunks)} chunks, {len(parts)} with Hangul -> {len(ko_text)} ko chars")
+
+    if not ko_text:
+        return '', ''
+    return ko_text, _translate_korean(ko_text, request_id)
+
+
+def transcribe_segment(samples, sr, request_id, enable_s2t=True, lang_mode=None):
+    """Transcribe one segment.
+
+    zh mode (default): Chinese-only transcript of a possibly Korean/Chinese
+    recording. ko-zh mode: (korean, chinese) pair for a Korean-only recording.
+    """
+    if lang_mode is None:
+        lang_mode = app_config['lang_mode']
+    if lang_mode == 'ko-zh':
+        return _transcribe_korean_segment(samples, sr, request_id)
+
     pool = get_request_pool()
     chunks = _speech_chunks(samples, sr)
     if not chunks:
@@ -517,14 +618,22 @@ def transcribe_segment(samples, sr, request_id, enable_s2t=True):
     return text
 
 
-def transcribe_wav(audio_path, request_id, user_prompt=None, system_prompt=None, enable_s2t=True):
-    """Custom prompts keep the single-pass behaviour; otherwise use the chunked pipeline."""
+def transcribe_wav(audio_path, request_id, user_prompt=None, system_prompt=None, enable_s2t=True, lang_mode=None):
+    """Custom prompts keep the single-pass behaviour (zh mode only); otherwise use the chunked pipeline."""
+    if lang_mode is None:
+        lang_mode = app_config['lang_mode']
     if user_prompt or system_prompt:
+        if lang_mode == 'ko-zh':
+            raise ValueError("custom prompt/system_prompt are only supported in zh mode")
         return transcribe_audio_file(audio_path, request_id, user_prompt=user_prompt,
                                      system_prompt=system_prompt, enable_s2t=enable_s2t)
     samples, sr = librosa.load(audio_path, sr=16000, mono=True)
-    text = transcribe_segment(samples, sr, request_id, enable_s2t=enable_s2t)
-    print(f"[{request_id}] Transcription: {len(text)} chars")
+    text = transcribe_segment(samples, sr, request_id, enable_s2t=enable_s2t, lang_mode=lang_mode)
+    if lang_mode == 'ko-zh':
+        ko_text, zh_text = text
+        print(f"[{request_id}] Transcription: ko {len(ko_text)} chars, zh {len(zh_text)} chars")
+    else:
+        print(f"[{request_id}] Transcription: {len(text)} chars")
     return text
 
 
@@ -565,11 +674,17 @@ def get_silence_based_split_points(audio_array, sr, segment_duration, top_db=30,
     return split_points
 
 
-def process_audio_segments(audio_path, request_id, segment_duration=None, segment_start=0, output_path=None, **kwargs):
+def process_audio_segments(audio_path, request_id, segment_duration=None, segment_start=0,
+                           output_path=None, lang_mode=None, **kwargs):
     """
     Split long audio into segments and transcribe each via vLLM.
-    Results are appended to a text file as each segment completes.
+
+    zh mode: results are appended to a text file as each segment completes.
+    ko-zh mode: returns a (korean, chinese) pair; callers write the two files.
     """
+    if lang_mode is None:
+        lang_mode = app_config['lang_mode']
+    ko_zh = lang_mode == 'ko-zh'
     if segment_duration is None:
         segment_duration = app_config['segment_duration']
     print(f"[{request_id}] Loading audio: {audio_path}")
@@ -597,7 +712,7 @@ def process_audio_segments(audio_path, request_id, segment_duration=None, segmen
         normalized_path = normalize_audio(audio_path, request_id)
         short_audio = normalized_path or converted_path or audio_path
         try:
-            return transcribe_wav(short_audio, request_id, **kwargs)
+            return transcribe_wav(short_audio, request_id, lang_mode=lang_mode, **kwargs)
         finally:
             for p in [normalized_path, converted_path]:
                 if p and os.path.exists(p):
@@ -629,7 +744,8 @@ def process_audio_segments(audio_path, request_id, segment_duration=None, segmen
     print(f"[{request_id}] Split into {len(segments)} segments (silence-aware, target {segment_duration}s each)")
 
     if segment_start >= len(segments):
-        return f"Error: segment_start ({segment_start}) >= total segments ({len(segments)})"
+        msg = f"Error: segment_start ({segment_start}) >= total segments ({len(segments)})"
+        return (msg, '') if ko_zh else msg
 
     segment_indices = list(range(segment_start, len(segments)))
     num_workers = min(len(segment_indices), app_config['concurrent_segments'])
@@ -647,9 +763,13 @@ def process_audio_segments(audio_path, request_id, segment_duration=None, segmen
             print(f"[{request_id}] Segment {idx+1}/{len(segments)} started (at {start_mins:.1f} min)...")
             norm_path = normalize_audio(seg_path, f"{request_id}_seg{idx}")
             seg_audio = norm_path or seg_path
-            text = transcribe_wav(seg_audio, f"{request_id}_seg{idx}", **kwargs)
-            print(f"[{request_id}] Segment {idx+1}/{len(segments)} done ({len(text)} chars)")
-            return idx, text, None
+            payload = transcribe_wav(seg_audio, f"{request_id}_seg{idx}", lang_mode=lang_mode, **kwargs)
+            if ko_zh:
+                ko_len, zh_len = payload
+                print(f"[{request_id}] Segment {idx+1}/{len(segments)} done (ko {ko_len} chars, zh {zh_len} chars)")
+            else:
+                print(f"[{request_id}] Segment {idx+1}/{len(segments)} done ({len(payload)} chars)")
+            return idx, payload, None
         except Exception as e:
             return idx, None, e
         finally:
@@ -665,14 +785,24 @@ def process_audio_segments(audio_path, request_id, segment_duration=None, segmen
         with ThreadPoolExecutor(max_workers=num_workers) as executor:
             futures = {executor.submit(_process_segment, idx): idx for idx in segment_indices}
             for future in as_completed(futures):
-                idx, text, err = future.result()
+                idx, payload, err = future.result()
                 if err:
-                    results_map[idx] = f"[Error in segment {idx}: {err}]"
                     print(f"[{request_id}] Segment {idx+1} error: {err}")
+                    if ko_zh:
+                        results_map[idx] = (f"[Error in segment {idx}: {err}]", '')
+                    else:
+                        results_map[idx] = f"[Error in segment {idx}: {err}]"
                 else:
-                    results_map[idx] = text
+                    results_map[idx] = payload
 
         results = [results_map[idx] for idx in segment_indices]
+
+        if ko_zh:
+            ko_merged = "\n\n".join(r[0] for r in results if r and r[0])
+            zh_merged = "\n\n".join(r[1] for r in results if r and r[1])
+            print(f"[{request_id}] Done. ko {len(ko_merged)} chars, zh {len(zh_merged)} chars")
+            return ko_merged, zh_merged
+
         merged = "\n\n".join(r for r in results if r)
 
         with open(output_path, 'w', encoding='utf-8') as f:
@@ -752,6 +882,12 @@ def _transcribe_impl(return_format='file'):
             enable_s2t = request.form.get('enable_s2t', 'true').lower() == 'true'
             custom_prompt = request.form.get('prompt', None)
             custom_system_prompt = request.form.get('system_prompt', None)
+            lang_mode = (request.form.get('lang_mode') or request.args.get('lang_mode')
+                         or app_config['lang_mode']).lower()
+            if lang_mode not in ('zh', 'ko-zh'):
+                return jsonify({"error": f"Unknown lang_mode '{lang_mode}' (use 'zh' or 'ko-zh')"}), 400
+            if lang_mode == 'ko-zh' and (custom_prompt or custom_system_prompt):
+                return jsonify({"error": "ko-zh mode does not accept custom prompt/system_prompt"}), 400
 
             transcription = process_audio_segments(
                 input_path,
@@ -761,9 +897,34 @@ def _transcribe_impl(return_format='file'):
                 enable_s2t=enable_s2t,
                 user_prompt=custom_prompt,
                 system_prompt=custom_system_prompt,
+                lang_mode=lang_mode,
             )
 
         timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
+
+        if lang_mode == 'ko-zh':
+            ko_text, zh_text = transcription
+            ko_name = f"{timestamp}.ko.txt"
+            zh_name = f"{timestamp}.zh.txt"
+            for name, content in ((ko_name, ko_text), (zh_name, zh_text)):
+                with open(os.path.join(OUTPUTS_DIR, name), 'w', encoding='utf-8') as f:
+                    f.write(content)
+            if return_format == 'json':
+                return jsonify({
+                    "status": "success",
+                    "korean": ko_text,
+                    "chinese": zh_text,
+                    "output_files": [ko_name, zh_name],
+                    "timestamp": datetime.now().isoformat(),
+                })
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(ko_name, ko_text)
+                zf.writestr(zh_name, zh_text)
+            buf.seek(0)
+            return send_file(buf, as_attachment=True,
+                             download_name=f"{timestamp}.zip", mimetype='application/zip')
+
         output_filename = f"{timestamp}.txt"
         output_path = os.path.join(OUTPUTS_DIR, output_filename)
         with open(output_path, 'w', encoding='utf-8') as f:
@@ -813,6 +974,9 @@ def _get_args():
     parser.add_argument('--temperature', type=float, default=float(os.environ.get('TEMPERATURE', '0.1')))
     parser.add_argument('--file', type=str, default=None,
                         help='Process a single file locally and exit (skips Flask server)')
+    parser.add_argument('--lang-mode', type=str, default=None, choices=['zh', 'ko-zh'],
+                        help="Transcription mode: 'zh' (default) = Chinese interpreter transcripts; "
+                             "'ko-zh' = Korean-only audio -> <name>.ko.txt + <name>.zh.txt")
     return parser.parse_args()
 
 
@@ -823,6 +987,8 @@ if __name__ == "__main__":
         app_config['vllm_base_url'] = args.vllm_url
     if args.model:
         app_config['model'] = args.model
+    if args.lang_mode:
+        app_config['lang_mode'] = args.lang_mode
     app_config['segment_duration'] = args.segment_duration
     app_config['max_tokens'] = args.max_tokens
     app_config['temperature'] = args.temperature
@@ -835,6 +1001,22 @@ if __name__ == "__main__":
         out_path = os.path.join(OUTPUTS_DIR, f"{stem_no_ext}.txt")
         print(f"[INFO] vLLM URL: {app_config['vllm_base_url']}")
         print(f"[INFO] File:     {args.file}")
+        print(f"[INFO] Mode:     {app_config['lang_mode']}")
+        if app_config['lang_mode'] == 'ko-zh':
+            out_ko, out_zh = _ko_zh_pair(out_path)
+            print(f"[INFO] Output:   {out_ko}")
+            print(f"[INFO] Output:   {out_zh}")
+            ko_text, zh_text = process_audio_segments(
+                args.file,
+                request_id,
+                segment_duration=args.segment_duration,
+                lang_mode='ko-zh',
+            )
+            for path, content in ((out_ko, ko_text), (out_zh, zh_text)):
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(content)
+                print(f"[DONE] Saved: {path}")
+            sys.exit(0)
         print(f"[INFO] Output:   {out_path}")
         result = process_audio_segments(
             args.file,
@@ -850,6 +1032,7 @@ if __name__ == "__main__":
     print(f"[INFO] vLLM URL:        {app_config['vllm_base_url']}")
     print(f"[INFO] Model:           {app_config['model']}")
     print(f"[INFO] Segment:         {app_config['segment_duration']}s")
+    print(f"[INFO] Lang mode:       {app_config['lang_mode']}")
     print(f"[INFO] Flask:           {args.host}:{args.port}")
     print("[INFO] Endpoints:")
     print("  GET  /health")
